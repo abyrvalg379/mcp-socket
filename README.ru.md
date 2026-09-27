@@ -119,6 +119,21 @@ TCP-сервер (фоновый поток, localhost:9876)
 handlers.py → {"status": "success", "result": ...} | {"status": "error", ...}
 ```
 
+## Смоук-тест
+
+`tests/socket_smoke.py` — read-only смоук живого моста: сырой TCP по
+wire-протоколу, только read-only команды (`get_bridge_info`, `get_scene_info`,
+`get_hierarchy`, `list_presets`, `get_pipeline_conventions`). Сцену не
+трогает — можно гонять посреди работы:
+
+```
+python tests/socket_smoke.py blender
+```
+
+Код возврата 0, когда все доступные мосты прошли проверки. Запускать перед
+релизом; тот же скрипт без аргументов проверяет ещё ветки Maya (`:7777`) и
+Houdini (`:9877`).
+
 ## История версий
 
 - **2.6.0** — **лог + реплей агентских сессий** (`sessions.py`): каждая команда

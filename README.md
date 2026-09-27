@@ -6,6 +6,9 @@
 ZCode (or any `blender-mcp` 1.6.x-compatible client). Wire-compatible with the
 `blender-mcp.exe` protocol — no MCP config changes needed on the client side.
 
+![Smoke 5/5 passing](https://img.shields.io/badge/smoke-5%2F5%20passing-brightgreen)
+![Blender](https://img.shields.io/badge/Blender-4.2%2B-orange)
+
 *Документация на русском: [README.ru.md](README.ru.md) · Полный мануал по каждой функции: [MANUAL.md](MANUAL.md)*
 
 Author: **Maksim Kovalev** · License: GPL-3.0-or-later
@@ -150,6 +153,22 @@ mcp_socket/
 └── mcp_server/
     └── server.py           thin stdio MCP server (stdlib-only JSON-RPC)
 ```
+
+## Smoke test
+
+`tests/socket_smoke.py` is a read-only smoke test for the live bridge — it
+talks raw TCP on the wire protocol and checks the read-only commands
+(`get_bridge_info`, `get_scene_info`, `get_hierarchy`, `list_presets`,
+`get_pipeline_conventions`). It never mutates the scene, so it is safe to run
+mid-session:
+
+```
+python tests/socket_smoke.py blender
+```
+
+Exit code is 0 when every reachable bridge passes its checks. Run it before a
+release; the same script with no arguments also smokes the Maya (`:7777`) and
+Houdini (`:9877`) branches of the family.
 
 ## Changelog
 
