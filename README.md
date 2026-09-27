@@ -6,7 +6,7 @@
 ZCode (or any `blender-mcp` 1.6.x-compatible client). Wire-compatible with the
 `blender-mcp.exe` protocol — no MCP config changes needed on the client side.
 
-![Smoke 5/5 passing](https://img.shields.io/badge/smoke-5%2F5%20passing-brightgreen)
+![smoke](https://github.com/abyrvalg379/mcp-socket/actions/workflows/smoke.yml/badge.svg)
 ![Blender](https://img.shields.io/badge/Blender-4.2%2B-orange)
 
 *Документация на русском: [README.ru.md](README.ru.md) · Полный мануал по каждой функции: [MANUAL.md](MANUAL.md)*
@@ -169,6 +169,11 @@ python tests/socket_smoke.py blender
 Exit code is 0 when every reachable bridge passes its checks. Run it before a
 release; the same script with no arguments also smokes the Maya (`:7777`) and
 Houdini (`:9877`) branches of the family.
+
+CI runs `tests/ci_smoke.py` on every push to `main`: it boots Blender
+headless, starts the bridge in-process and exercises the wire protocol
+end-to-end (including `execute_code` and the error path) — the badge in the
+header reflects that run.
 
 ## Changelog
 

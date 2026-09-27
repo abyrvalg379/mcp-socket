@@ -1,0 +1,23 @@
+name: smoke
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Blender 5.2 LTS
+        run: |
+          curl -sL -o blender.tar.xz \
+            https://download.blender.org/release/Blender5.2/blender-5.2.2-linux-x64.tar.xz
+          tar -xf blender.tar.xz
+
+      - name: Bridge smoke (headless)
+        run: |
+          ./blender-5.2.2-linux-x64/blender -b --factory-startup \
+            --python tests/ci_smoke.py
