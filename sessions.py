@@ -211,35 +211,60 @@ def read_replayable(path: str) -> List[Tuple[str, Dict[str, Any]]]:
     return steps
 
 
+def _live_server():
+    """The running bridge instance, or None outside Blender."""
+    try:
+        import bpy
+    except ImportError:
+        return None
+    return getattr(bpy.types, "mcp_socket_server", None)
+
+
 def run_replay(path: str) -> Dict[str, Any]:
     """Re-execute the last session's replayable commands, in order.
 
-    Each step runs the same handler the bridge would call, on the main
-    thread (replay runs inside an operator). One failure is reported and
-    the rest still run. Replay steps are recorded back into the log with
-    ``replay: true`` so an audit shows the re-run too.
+    Steps go through the server's normal execution path, so parameter
+    validation, slow-command warnings and the undo checkpoint behave exactly
+    as they do for a live client. One checkpoint is pushed before the whole
+    run: a single Undo rolls back everything the replay changed.
     """
     from . import handlers
     steps = read_replayable(path)
     if not steps:
         raise ValueError("No replayable commands in %s (nothing mutating "
                          "and successful was recorded)." % os.path.basename(path))
+
+    server = _live_server()
+    if server is not None and any(t == "execute_code" for t, _ in steps):
+        server._drop_undo_checkpoint("execute_code", force=True)
+
     results: List[Dict[str, Any]] = []
     ok = 0
     for cmd_type, params in steps:
         started = time.monotonic()
+        detail = ""
         try:
-            handler = handlers.HANDLERS.get(cmd_type)
-            if handler is None:
-                raise RuntimeError("no handler")
-            handler(**params)
-            status = "success"
-            ok += 1
+            if server is not None:
+                response = server.execute_command(
+                    {"type": cmd_type, "params": params}, checkpoint=False)
+                status = response.get("status", "error")
+                detail = response.get("message", "")
+            else:
+                handler = handlers.HANDLERS.get(cmd_type)
+                if handler is None:
+                    raise RuntimeError("no handler")
+                handler(**params)
+                status = "success"
         except Exception as exc:  # noqa: BLE001 — one failure must not stop replay
-            status = "error: %s" % str(exc)[:160]
-        record_command(cmd_type, params, "success" if status == "success" else "error",
+            status = "error"
+            detail = str(exc)
+        ok += status == "success"
+        record_command(cmd_type, params, status,
                        time.monotonic() - started, replay=True)
-        results.append({"type": cmd_type, "status": status})
+        entry = {"type": cmd_type, "status": status}
+        if detail:
+            entry["message"] = str(detail)[:200]
+        results.append(entry)
     return {
         "replayed": True,
         "filepath": path,
