@@ -16,15 +16,18 @@ Wire protocol (matches blender-mcp 1.6.x):
 There is **no framing byte** — the client accumulates received bytes and tries
 ``json.loads`` until it parses whole. We do the same when reading requests.
 
-Thread-safety: the socket runs on a background thread, but ``bpy`` is only
+Thread-safety: the socket runs on background threads, but ``bpy`` is only
 safe on the main thread. Each request is therefore handed to
-``bpy.app.timers.register`` with ``first_interval=0.0``; the result is sent
-back from that timer callback.
+``bpy.app.timers.register`` with ``first_interval=0.0``; the timer callback
+only queues the reply. Sending is done by the connection's own writer thread,
+so a slow or dead client can never block Blender's UI.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
+import queue
 import socket
 import sys
 import threading
@@ -69,9 +72,90 @@ _UNDO_GUARDED_TYPES = {"execute_code"}
 
 # Idle read timeout per client connection. blender-mcp.exe opens a fresh
 # socket per command and closes it after the reply, so a socket that has been
-# silent for this long is a half-closed zombie — drop it so the active-client
-# counter returns to zero. Generous enough to never fire mid-request.
+# silent for this long *with no command in flight* is a half-closed zombie —
+# drop it so the active-client counter returns to zero. While a command is
+# still running the timeout only re-arms, so long renders/exports survive.
 _CLIENT_IDLE_TIMEOUT = 30.0
+
+# Replies are written from the connection's own writer thread. Keep a single
+# send attempt short: a client that stopped reading must not pin a thread.
+_SEND_TIMEOUT = 5.0
+
+# Hard cap on one request document. 5 MB is far above any real bpy snippet
+# and stops a broken client from growing the buffer without bound.
+_MAX_REQUEST_BYTES = 5 * 1024 * 1024
+
+# How long to wait for in-flight replies after the client half-closed (EOF).
+_DRAIN_WAIT_SECONDS = 300.0
+
+
+class _ClientConnection:
+    """One accepted socket: a reader thread plus a writer thread.
+
+    The reader owns ``recv`` and dispatches commands; Blender's main thread
+    only queues replies here, and the writer thread owns ``sendall``. That
+    keeps a slow or dead client from blocking the UI, and a command running
+    longer than the idle timeout no longer loses its socket.
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.replies: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        self._pending = 0
+        self._drained = threading.Event()
+        self._drained.set()
+        self.writer = threading.Thread(target=self._write_loop, daemon=True)
+
+    def start(self) -> None:
+        self.writer.start()
+
+    @property
+    def pending(self) -> int:
+        with self._lock:
+            return self._pending
+
+    def expect_reply(self) -> None:
+        with self._lock:
+            self._pending += 1
+            self._drained.clear()
+
+    def deliver(self, response: Dict[str, Any], meta: Dict[str, Any]) -> None:
+        self.replies.put((response, meta))
+
+    def wait_drained(self, timeout: float) -> bool:
+        return self._drained.wait(timeout)
+
+    def close(self) -> None:
+        self.replies.put(None)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _write_loop(self) -> None:
+        while True:
+            item = self.replies.get()
+            if item is None:
+                return
+            response, meta = item
+            delivered = False
+            try:
+                self.sock.settimeout(_SEND_TIMEOUT)
+                self.sock.sendall(json.dumps(response).encode("utf-8"))
+                delivered = True
+            except OSError as exc:
+                print(f"{_TAG} reply not delivered: {exc}")
+            finally:
+                with self._lock:
+                    self._pending = max(0, self._pending - 1)
+                    if self._pending == 0:
+                        self._drained.set()
+                if meta.get("type"):
+                    sessions.record_command(meta["type"], meta.get("params") or {},
+                                            meta.get("status", "error"),
+                                            meta.get("elapsed", 0.0),
+                                            reply_delivered=delivered)
 
 
 class MCPSocketServer:
@@ -96,6 +180,11 @@ class MCPSocketServer:
         self._last_status: Optional[str] = None         # "success" | "error"
         self._last_command_ts: float = 0.0              # monotonic seconds
         self._total_commands: int = 0
+
+        # Live connections: stop() closes their sockets so the reader/writer
+        # threads cannot outlive an add-on reload.
+        self._connections: set = set()
+        self._connections_lock = threading.Lock()
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -156,6 +245,12 @@ class MCPSocketServer:
             except OSError:
                 pass
             self.socket = None
+        # Close live connections too: their reader/writer threads must not
+        # survive an add-on reload holding an old socket.
+        with self._connections_lock:
+            connections = list(self._connections)
+        for conn in connections:
+            conn.close()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
@@ -165,7 +260,9 @@ class MCPSocketServer:
     # ── accept loop (background thread) ───────────────────────────────────
 
     def _accept_loop(self) -> None:
-        assert self.socket is not None
+        sock = self.socket
+        if sock is None:
+            return
         while self.running:
             try:
                 client, address = self.socket.accept()
@@ -185,10 +282,13 @@ class MCPSocketServer:
     # ── per-client loop (background thread) ───────────────────────────────
 
     def _handle_client(self, client: socket.socket) -> None:
-        # Idle timeout: drop connections that go silent so the active-client
-        # counter can't get stuck on a half-closed socket. A live MCP client
-        # sends a command within a few seconds of connecting.
+        # The idle timeout only applies between commands: while one is running
+        # the loop just re-arms it, so a long render never loses the socket.
         client.settimeout(_CLIENT_IDLE_TIMEOUT)
+        conn = _ClientConnection(client)
+        conn.start()
+        with self._connections_lock:
+            self._connections.add(conn)
         buffer = b""
         try:
             with self._state_lock:
@@ -197,44 +297,72 @@ class MCPSocketServer:
                 try:
                     data = client.recv(_RECV_CHUNK)
                 except socket.timeout:
-                    # No data for the whole idle window → assume the client
-                    # is gone. Decrement happens in finally.
+                    if conn.pending:
+                        continue  # command still running — not a zombie
                     print(f"{_TAG} client idle, closing connection")
                     break
                 if not data:
-                    break  # client disconnected cleanly
+                    # Client half-closed: let queued replies go out first.
+                    if conn.pending:
+                        conn.wait_drained(_DRAIN_WAIT_SECONDS)
+                    break
                 buffer += data
-                # The wire has no delimiter: keep trying to parse as complete JSON.
-                command, consumed = _try_parse(buffer)
-                if command is None:
-                    continue
-                buffer = buffer[consumed:]
-                self._record_command_seen(command.get("type"))
-                self._dispatch(client, command)
+                if len(buffer) > _MAX_REQUEST_BYTES:
+                    self._reject_oversize(conn)
+                    break
+                # The wire has no delimiter: parse every complete document.
+                while True:
+                    command, consumed = _try_parse(buffer)
+                    if command is None:
+                        break
+                    buffer = buffer[consumed:]
+                    self._record_command_seen(command.get("type"))
+                    conn.expect_reply()
+                    self._dispatch(conn, command)
         except (ConnectionError, OSError) as exc:
-            print(f"{_TAG} connection error: {exc}")
+            if self.running:
+                print(f"{_TAG} connection error: {exc}")
         except Exception as exc:  # noqa: BLE001 — never let a client thread die silently
             print(f"{_TAG} handler thread crashed: {exc}")
             traceback.print_exc()
         finally:
+            with self._connections_lock:
+                self._connections.discard(conn)
             with self._state_lock:
                 self._active_clients = max(0, self._active_clients - 1)
-            try:
-                client.close()
-            except OSError:
-                pass
+            conn.close()
+            if conn.writer.is_alive() and conn.writer is not threading.current_thread():
+                conn.writer.join(timeout=2.0)
             print(f"{_TAG} client handler stopped")
+
+    def _reject_oversize(self, conn: "_ClientConnection") -> None:
+        """Answer an oversized request with one clear error, then drop it."""
+        conn.expect_reply()
+        conn.deliver(
+            {"status": "error",
+             "message": f"Request too large: over {_MAX_REQUEST_BYTES} bytes. "
+                        f"Split it into several commands."},
+            {"type": None, "params": {}, "status": "error", "elapsed": 0.0},
+        )
+        conn.wait_drained(_SEND_TIMEOUT + 1.0)
 
     # ── command execution (main thread) ───────────────────────────────────
 
-    def _dispatch(self, client: socket.socket, command: Dict[str, Any]) -> None:
-        """Schedule ``command`` on the main thread and stream the reply back."""
+    def _dispatch(self, conn: "_ClientConnection",
+                  command: Dict[str, Any]) -> None:
+        """Schedule ``command`` on the main thread and queue the reply."""
         cmd_type = command.get("type")
+        meta = {
+            "type": cmd_type if isinstance(cmd_type, str) else None,
+            "params": command.get("params") or {},
+            "status": "error",
+            "elapsed": 0.0,
+        }
 
         def run_on_main_thread():
             started = time.monotonic()
             try:
-                response = self._execute(command)
+                response = self.execute_command(command)
             except Exception as exc:  # noqa: BLE001 — surface as protocol error
                 print(f"{_TAG} command failed: {exc}")
                 traceback.print_exc()
@@ -242,13 +370,11 @@ class MCPSocketServer:
             elapsed = time.monotonic() - started
             # Record final outcome (success/error) for the UI.
             self._record_command_done(cmd_type, response.get("status", "error"))
-            if isinstance(cmd_type, str):
-                sessions.record_command(cmd_type, command.get("params") or {},
-                                        response.get("status", "error"), elapsed)
-            try:
-                client.sendall((json.dumps(response)).encode("utf-8"))
-            except OSError:
-                print(f"{_TAG} failed to send reply — client gone")
+            # The reply is sent (and the session log written) by the writer
+            # thread, so a slow client never blocks Blender's main thread.
+            meta["status"] = response.get("status", "error")
+            meta["elapsed"] = elapsed
+            conn.deliver(response, meta)
             return None  # timers must return None to not repeat
 
         # Execute on Blender's main thread; bpy is not thread-safe.
@@ -256,13 +382,13 @@ class MCPSocketServer:
             bpy.app.timers.register(run_on_main_thread, first_interval=0.0)
         except ValueError:
             # Timer already registered (shouldn't happen with a fresh function);
-            # fall back to sending an error so the client doesn't hang.
-            client.sendall((json.dumps({
-                "status": "error",
-                "message": "Could not schedule command on main thread",
-            })).encode("utf-8"))
+            # queue an error so the client doesn't hang.
+            conn.deliver({"status": "error",
+                          "message": "Could not schedule command on main thread"},
+                         meta)
 
-    def _execute(self, command: Dict[str, Any]) -> Dict[str, Any]:
+    def execute_command(self, command: Dict[str, Any],
+                        checkpoint: bool = True) -> Dict[str, Any]:
         cmd_type = command.get("type")
         params = command.get("params") or {}
         if not isinstance(cmd_type, str):
@@ -278,7 +404,8 @@ class MCPSocketServer:
                 ),
             }
 
-        self._drop_undo_checkpoint(cmd_type)
+        if checkpoint:
+            self._drop_undo_checkpoint(cmd_type)
 
         started = time.monotonic()
         try:
@@ -306,13 +433,14 @@ class MCPSocketServer:
                 continue
         return True
 
-    def _drop_undo_checkpoint(self, cmd_type: str) -> None:
+    def _drop_undo_checkpoint(self, cmd_type: str, force: bool = False) -> None:
         """Push an undo checkpoint before the first command of an agent session.
 
         Script-level changes are invisible to Blender's undo stack until the
         next push; dropping a checkpoint right before the mutating command
         snapshots the pre-session state, so one undo returns everything the
-        agent did after it. Runs on the main thread (we are inside _execute).
+        agent did after it. Runs on the main thread (we are inside
+        execute_command).
 
         ⚠ Prints go to ``sys.stderr`` on purpose: the stdout tee can be
         re-established mid-execution by an addon reinstall (redirect_stdout
@@ -321,12 +449,15 @@ class MCPSocketServer:
         """
         if cmd_type not in _UNDO_GUARDED_TYPES or not self._undo_checkpoint_enabled():
             return
-        if self._last_command_ts:
-            gap = time.monotonic() - self._last_command_ts
+        if not force:
+            if self._last_command_ts:
+                gap = time.monotonic() - self._last_command_ts
+            else:
+                gap = _SESSION_GAP_SECONDS + 1.0  # first command of the process
+            if gap <= _SESSION_GAP_SECONDS:
+                return  # same session — the earlier checkpoint still covers it
         else:
-            gap = _SESSION_GAP_SECONDS + 1.0  # first command of the process
-        if gap <= _SESSION_GAP_SECONDS:
-            return  # same session — the earlier checkpoint still covers it
+            gap = _SESSION_GAP_SECONDS + 1.0
         try:
             bpy.ops.ed.undo_push(message="MCP Socket: agent session checkpoint")
             print(f"{_TAG} undo checkpoint (session gap {gap:.0f}s)", file=sys.stderr)

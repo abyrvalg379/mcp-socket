@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -71,6 +72,10 @@ _SESSIONS_KEEP = 30
 
 _state: Dict[str, Any] = {"file": None, "last_ts": 0.0}
 
+# The bridge writes the session log from per-connection writer threads (after
+# the reply is actually sent), so appends must be serialised.
+_write_lock = threading.Lock()
+
 
 def sessions_dir() -> str:
     return os.path.join(tempfile.gettempdir(), "mcp_socket", "sessions")
@@ -81,36 +86,42 @@ def current_session_file() -> Optional[str]:
 
 
 def record_command(cmd_type: str, params: Dict[str, Any], status: str,
-                   elapsed_s: float, replay: bool = False) -> None:
-    """Append one command to the current session file (main thread only).
+                   elapsed_s: float, replay: bool = False,
+                   reply_delivered: bool = True) -> None:
+    """Append one command to the current session file.
 
-    A gap longer than _SESSION_GAP_SECONDS since the previous recorded
-    command starts a new file — the same session boundary the undo
+    Called from the connection's writer thread once the reply was actually
+    sent (or failed to send), so ``reply_delivered=False`` marks an entry the
+    agent never saw. A gap longer than _SESSION_GAP_SECONDS since the previous
+    recorded command starts a new file — the same session boundary the undo
     checkpoint uses. Never raises: logging must not break the command.
     """
     if cmd_type in _SKIP_RECORD_TYPES:
         return
     try:
-        now = time.monotonic()
-        if _state["last_ts"] and (now - _state["last_ts"]) <= _SESSION_GAP_SECONDS \
-                and _state["file"] and os.path.isfile(_state["file"]):
-            path = _state["file"]
-        else:
-            path = _new_session_file()
-        _state["file"] = path
-        _state["last_ts"] = now
+        with _write_lock:
+            now = time.monotonic()
+            if _state["last_ts"] and (now - _state["last_ts"]) <= _SESSION_GAP_SECONDS \
+                    and _state["file"] and os.path.isfile(_state["file"]):
+                path = _state["file"]
+            else:
+                path = _new_session_file()
+            _state["file"] = path
+            _state["last_ts"] = now
 
-        entry = {
-            "ts": round(time.time(), 3),
-            "type": cmd_type,
-            "params": params,
-            "status": status,
-            "elapsed_s": round(elapsed_s, 3),
-        }
-        if replay:
-            entry["replay"] = True
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            entry = {
+                "ts": round(time.time(), 3),
+                "type": cmd_type,
+                "params": params,
+                "status": status,
+                "elapsed_s": round(elapsed_s, 3),
+            }
+            if replay:
+                entry["replay"] = True
+            if not reply_delivered:
+                entry["reply_delivered"] = False
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as exc:  # noqa: BLE001 — logging must never break commands
         print(f"{_TAG} session log write failed: {exc}", file=__import__("sys").stderr)
 
@@ -179,6 +190,7 @@ def session_info() -> Dict[str, Any]:
 
 def _is_replayable(entry: Dict[str, Any]) -> bool:
     return (entry.get("status") == "success"
+            and entry.get("reply_delivered", True)
             and entry.get("type") not in _REPLAY_SKIP_TYPES)
 
 
