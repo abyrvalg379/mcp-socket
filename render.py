@@ -105,6 +105,9 @@ def render_offscreen(filepath: str, mode: str = "viewport",
                 bpy.ops.render.opengl(write_still=True)
             engine = "VIEWPORT_OPENGL"
         else:
+            if scene.camera is None:
+                raise ValueError("No camera in the scene — assign one for "
+                                 "mode='camera' or use mode='viewport'.")
             engine = r.engine
             bpy.ops.render.render(write_still=True)
     except Exception as exc:

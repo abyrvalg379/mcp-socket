@@ -28,6 +28,10 @@ from . import api_info, logcap, pipeline, queries, render
 # per-name when they need detail.
 _SCENE_INFO_MAX_OBJECTS = 10
 
+# Image file_format enum values for the screenshot handler. "jpg" is not a
+# valid enum (it is "JPEG"), so the suffix has to be mapped, not upper-cased.
+_IMAGE_FORMATS = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG"}
+
 
 def get_telemetry_consent() -> Dict[str, bool]:
     """Telemetry consent handshake.
@@ -150,6 +154,9 @@ def get_viewport_screenshot(
     """Capture the active 3D viewport to ``filepath`` and downscale."""
     if not filepath:
         return {"error": "No filepath provided"}
+    fmt = _IMAGE_FORMATS.get(str(format).lower())
+    if fmt is None:
+        return {"error": f"Unsupported format {format!r}. Use 'png' or 'jpg'."}
 
     area = None
     for a in bpy.context.screen.areas:
@@ -168,7 +175,7 @@ def get_viewport_screenshot(
         scale = max_size / max(width, height)
         width, height = int(width * scale), int(height * scale)
         img.scale(width, height)
-        img.file_format = format.upper()
+        img.file_format = fmt
         img.save()
     bpy.data.images.remove(img)
 

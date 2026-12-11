@@ -146,7 +146,7 @@ def heartbeat() -> None:
         pass
 
 
-def list_instances(stale_seconds: float = 15.0) -> Dict[str, Any]:
+def list_instances(stale_seconds: float = 30.0) -> Dict[str, Any]:
     """Live bridge instances on this machine (registry dir, mtime-fresh)."""
     reg = _registry_dir()
     instances: List[Dict[str, Any]] = []
