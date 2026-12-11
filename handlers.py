@@ -12,9 +12,11 @@ Wire protocol is the same as blender-mcp 1.6.x: ``send_command(type, params)``
 
 from __future__ import annotations
 
+import ast
 import io
 import mathutils
-from contextlib import redirect_stdout
+import traceback
+from contextlib import redirect_stdout, redirect_stderr
 from typing import Any, Dict, List
 
 import bpy
@@ -94,17 +96,50 @@ def get_object_info(name: str) -> Dict[str, Any]:
     return info
 
 
-def execute_code(code: str) -> Dict[str, Any]:
-    """Run arbitrary bpy Python code, return captured stdout.
+class CodeExecutionError(RuntimeError):
+    """User-code failure that keeps its captured output for the client."""
 
-    Powerful and dangerous by design — matches blender-mcp's execute_code so
-    MCP clients can drive Blender fully.
+    def __init__(self, message: str, stdout: str = "", stderr: str = "",
+                 traceback_text: str = "") -> None:
+        super().__init__(message)
+        self.mcp_stdout = stdout
+        self.mcp_stderr = stderr
+        self.mcp_traceback = traceback_text
+
+
+def execute_code(code: str) -> Dict[str, Any]:
+    """Run arbitrary bpy Python code, return captured stdout and the value.
+
+    Behaves like a REPL: the last expression's value comes back as ``value``
+    (repr), and both stdout and stderr are captured. A failure raises
+    CodeExecutionError carrying the traceback, so the client sees what broke
+    without a second round-trip to the console log.
     """
-    namespace: Dict[str, Any] = {"bpy": bpy}
-    buffer = io.StringIO()
-    with redirect_stdout(buffer):
-        exec(code, namespace)  # noqa: S102 — intentional, MCP bridge contract
-    return {"executed": True, "result": buffer.getvalue()}
+    namespace: Dict[str, Any] = {"bpy": bpy, "__name__": "__main__"}
+    out, err = io.StringIO(), io.StringIO()
+    value_repr = None
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            tree = ast.parse(code, "<mcp_socket>", "exec")
+            last_expr = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last_expr = ast.Expression(tree.body.pop().value)
+                ast.fix_missing_locations(last_expr)
+            exec(compile(tree, "<mcp_socket>", "exec"), namespace)
+            if last_expr is not None:
+                value = eval(compile(last_expr, "<mcp_socket>", "eval"), namespace)
+                value_repr = repr(value)
+    except Exception as exc:
+        raise CodeExecutionError(
+            str(exc) or type(exc).__name__,
+            stdout=out.getvalue(), stderr=err.getvalue(),
+            traceback_text=traceback.format_exc()) from exc
+
+    result: Dict[str, Any] = {"executed": True, "result": out.getvalue(),
+                              "value": value_repr}
+    if err.getvalue():
+        result["stderr"] = err.getvalue()
+    return result
 
 
 def get_viewport_screenshot(

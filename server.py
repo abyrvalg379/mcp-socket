@@ -407,12 +407,21 @@ class MCPSocketServer:
         if checkpoint:
             self._drop_undo_checkpoint(cmd_type)
 
+        # Validate the call before invoking the handler: a TypeError raised
+        # *inside* the handler is an execution error, not a bad request.
+        try:
+            inspect.signature(handler).bind(**params)
+        except TypeError as exc:
+            return {"status": "error",
+                    "message": f"Bad params for {cmd_type!r}: {exc}"}
+        except (ValueError, AttributeError):
+            pass  # builtins without an introspectable signature
+
         started = time.monotonic()
         try:
             result = handler(**params) if isinstance(params, dict) else handler()
-        except TypeError as exc:
-            # Param mismatch — surface clearly so the client can correct itself.
-            return {"status": "error", "message": f"Bad params for {cmd_type!r}: {exc}"}
+        except Exception as exc:  # noqa: BLE001 — protocol error, not a crash
+            return _error_response(exc)
         elapsed = time.monotonic() - started
         if elapsed > _HANDLER_WARN_SECONDS:
             print(f"{_TAG} slow command {cmd_type!r}: {elapsed:.1f}s")
@@ -503,6 +512,26 @@ class MCPSocketServer:
 
 
 # ── module helpers ────────────────────────────────────────────────────────
+
+# Error replies carry a short traceback: enough for the agent to fix the
+# command without a second round-trip. The full one is in the console ring.
+_TRACEBACK_TAIL_LINES = 30
+
+
+def _error_response(exc: BaseException) -> Dict[str, Any]:
+    """Protocol error payload: message, short traceback and captured stderr."""
+    tb = getattr(exc, "mcp_traceback", None) or "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__))
+    response: Dict[str, Any] = {
+        "status": "error",
+        "message": str(exc) or type(exc).__name__,
+        "traceback": "\n".join(tb.splitlines()[-_TRACEBACK_TAIL_LINES:]),
+    }
+    stderr = getattr(exc, "mcp_stderr", "")
+    if stderr:
+        response["stderr"] = stderr
+    return response
+
 
 def _try_parse(buffer: bytes) -> tuple[Optional[Dict[str, Any]], int]:
     """Return (decoded_command, bytes_consumed) or (None, 0) if incomplete.
