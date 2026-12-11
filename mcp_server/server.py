@@ -25,6 +25,60 @@ import sys
 
 _DEFAULT_PORT = 9876
 _CALL_TIMEOUT = 180.0  # seconds; generous for heavy exports
+_MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # runaway guard, replies are small
+
+
+class _DocFramer:
+    """Incremental JSON document boundary scanner (same wire as blender-mcp).
+
+    The bridge has no length prefix, so the reply boundary is found by
+    tracking bracket depth over the bytes received so far. Linear per byte:
+    the previous loop re-parsed the whole buffer on every 8 KB chunk.
+    """
+
+    __slots__ = ("i", "depth", "in_string", "escaped", "started")
+
+    def __init__(self) -> None:
+        self.i = 0
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+        self.started = False
+
+    def scan(self, buf: bytes) -> int:
+        """Index just past the first complete document, or -1 if incomplete."""
+        i = self.i
+        n = len(buf)
+        while i < n:
+            c = buf[i]
+            if not self.started:
+                if c in (0x20, 0x09, 0x0D, 0x0A):
+                    i += 1
+                    continue
+                if c not in (0x7B, 0x5B):
+                    self.i = n
+                    return -2
+                self.started = True
+                self.depth = 0
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif c == 0x5C:
+                    self.escaped = True
+                elif c == 0x22:
+                    self.in_string = False
+            elif c == 0x22:
+                self.in_string = True
+            elif c in (0x7B, 0x5B):
+                self.depth += 1
+            elif c in (0x7D, 0x5D):
+                self.depth -= 1
+                if self.depth == 0:
+                    self.i = i + 1
+                    return i + 1
+            i += 1
+        self.i = n
+        return -1
 
 
 def _bridge_port() -> int:
@@ -38,21 +92,27 @@ def _bridge_port() -> int:
 
 
 def _bridge_call(cmd_type: str, params: dict, port: int) -> dict:
-    """One bridge command: fresh socket, JSON in, JSON out (no framing —
-    accumulate bytes until they parse whole, matching blender-mcp clients)."""
+    """One bridge command: fresh socket, JSON in, JSON out.
+
+    The bridge has no length prefix, so the reply boundary comes from the
+    incremental bracket scanner — the buffer is never re-parsed per chunk.
+    """
     with socket.create_connection(("127.0.0.1", port), timeout=_CALL_TIMEOUT) as sock:
         sock.settimeout(_CALL_TIMEOUT)
         sock.sendall(json.dumps({"type": cmd_type, "params": params}).encode("utf-8"))
         buf = b""
+        framer = _DocFramer()
         while True:
             chunk = sock.recv(8192)
             if not chunk:
                 break
             buf += chunk
-            try:
-                return json.loads(buf.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
+            if len(buf) > _MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"Bridge reply exceeds {_MAX_RESPONSE_BYTES} bytes")
+            end = framer.scan(buf)
+            if end > 0:
+                return json.loads(buf[:end].decode("utf-8"))
     raise RuntimeError("Bridge closed the connection before replying")
 
 

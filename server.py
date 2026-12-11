@@ -290,6 +290,7 @@ class MCPSocketServer:
         with self._connections_lock:
             self._connections.add(conn)
         buffer = b""
+        framer = _DocFramer()
         try:
             with self._state_lock:
                 self._active_clients += 1
@@ -308,14 +309,31 @@ class MCPSocketServer:
                     break
                 buffer += data
                 if len(buffer) > _MAX_REQUEST_BYTES:
-                    self._reject_oversize(conn)
+                    self._reject(
+                        conn,
+                        f"Request too large: over {_MAX_REQUEST_BYTES} bytes. "
+                        f"Split it into several commands.",
+                    )
                     break
-                # The wire has no delimiter: parse every complete document.
-                while True:
-                    command, consumed = _try_parse(buffer)
-                    if command is None:
+                # The wire has no delimiter: cut every complete document out
+                # of the buffer (one linear scan, not a re-parse per split).
+                while buffer:
+                    end = framer.scan(buffer)
+                    if end == -1:
                         break
-                    buffer = buffer[consumed:]
+                    if end < 0:
+                        self._reject(conn, "Expected a JSON object or array")
+                        return
+                    raw, buffer = buffer[:end], buffer[end:]
+                    framer.reset()
+                    try:
+                        command = json.loads(raw.decode("utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        self._reject(conn, f"Malformed JSON: {exc}")
+                        return
+                    if not isinstance(command, dict):
+                        self._reject(conn, "Command must be a JSON object")
+                        return
                     self._record_command_seen(command.get("type"))
                     conn.expect_reply()
                     self._dispatch(conn, command)
@@ -335,13 +353,11 @@ class MCPSocketServer:
                 conn.writer.join(timeout=2.0)
             print(f"{_TAG} client handler stopped")
 
-    def _reject_oversize(self, conn: "_ClientConnection") -> None:
-        """Answer an oversized request with one clear error, then drop it."""
+    def _reject(self, conn: "_ClientConnection", message: str) -> None:
+        """Answer an unusable request with one clear error, then drop it."""
         conn.expect_reply()
         conn.deliver(
-            {"status": "error",
-             "message": f"Request too large: over {_MAX_REQUEST_BYTES} bytes. "
-                        f"Split it into several commands."},
+            {"status": "error", "message": message},
             {"type": None, "params": {}, "status": "error", "elapsed": 0.0},
         )
         conn.wait_drained(_SEND_TIMEOUT + 1.0)
@@ -533,24 +549,62 @@ def _error_response(exc: BaseException) -> Dict[str, Any]:
     return response
 
 
-def _try_parse(buffer: bytes) -> tuple[Optional[Dict[str, Any]], int]:
-    """Return (decoded_command, bytes_consumed) or (None, 0) if incomplete.
+class _DocFramer:
+    """Incremental JSON document boundary scanner.
 
-    Tries progressively larger prefixes: the longest prefix that parses as
-    valid JSON is consumed, leaving the tail for the next request.
+    The wire has no delimiter and no length prefix (blender-mcp protocol), so
+    the reader has to find where each document ends. Tracking bracket depth
+    over the bytes seen so far is linear; the old parser re-ran ``json.loads``
+    on every prefix and went quadratic on large or pipelined payloads.
     """
-    # Fast path: the whole buffer is one JSON document.
-    try:
-        return json.loads(buffer.decode("utf-8")), len(buffer)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
 
-    # Slow path: multiple documents concatenated without a delimiter.
-    # Scan for the shortest valid prefix.
-    for i in range(1, len(buffer)):
-        try:
-            obj = json.loads(buffer[:i].decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        return obj, i
-    return None, 0
+    __slots__ = ("i", "depth", "in_string", "escaped", "started")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.i = 0
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+        self.started = False
+
+    def scan(self, buf: bytes) -> int:
+        """Index just past the first complete document, or -1 if incomplete.
+
+        -2 means the buffer does not start with a JSON object/array, which is
+        not a valid bridge request.
+        """
+        i = self.i
+        n = len(buf)
+        while i < n:
+            c = buf[i]
+            if not self.started:
+                if c in (0x20, 0x09, 0x0D, 0x0A):  # space \t \r \n
+                    i += 1
+                    continue
+                if c not in (0x7B, 0x5B):         # { [
+                    self.i = n
+                    return -2
+                self.started = True
+                self.depth = 0
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif c == 0x5C:                   # backslash
+                    self.escaped = True
+                elif c == 0x22:                   # closing quote
+                    self.in_string = False
+            elif c == 0x22:                       # opening quote
+                self.in_string = True
+            elif c in (0x7B, 0x5B):               # { [
+                self.depth += 1
+            elif c in (0x7D, 0x5D):               # } ]
+                self.depth -= 1
+                if self.depth == 0:
+                    self.i = i + 1
+                    return i + 1
+            i += 1
+        self.i = n
+        return -1
